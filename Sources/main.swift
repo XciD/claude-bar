@@ -1,5 +1,4 @@
 import Cocoa
-import Security
 import ServiceManagement
 
 // MARK: - Data Model
@@ -59,88 +58,165 @@ func formatRelativeTime(_ date: Date) -> String {
     return m > 0 ? "\(totalH)h\(String(format: "%02d", m))" : "\(totalH)h"
 }
 
-func formatDrift(_ drift: Double) -> String {
-    drift >= 0 ? "+\(Int(drift))" : "\(Int(drift))"
+func formatAge(_ date: Date) -> String {
+    let minutes = Int(-date.timeIntervalSinceNow / 60)
+    if minutes < 1 { return "just now" }
+    return minutes < 60 ? "\(minutes)min ago" : "\(minutes / 60)h ago"
+}
+
+func formatPace(_ drift: Double) -> String {
+    let points = Int(abs(drift))
+    if points == 0 { return "On pace" }
+    return drift > 0 ? "\(points)% over pace" : "\(points)% under pace"
 }
 
 // MARK: - Keychain (/usr/bin/security CLI)
 
-func runSecurityCommand() -> [String: Any]? {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-    proc.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = Pipe()
-    guard (try? proc.run()) != nil else { return nil }
-    proc.waitUntilExit()
-    guard proc.terminationStatus == 0 else { return nil }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let oauth = json["claudeAiOauth"] as? [String: Any] else { return nil }
-    return oauth
-}
+let keychainService = "Claude Code-credentials"
 
-func readOAuthToken() -> String? {
-    return runSecurityCommand()?["accessToken"] as? String
-}
+/// `security -i` splits input lines at 4096 bytes, which would store truncated credentials.
+let maxSecurityLineBytes = 4000
 
-func isTokenExpired() -> Bool {
-    guard let oauth = runSecurityCommand(),
-          let expiresAt = oauth["expiresAt"] as? Int64 else { return true }
-    return Date().timeIntervalSince1970 * 1000 >= Double(expiresAt)
-}
+struct Credentials {
+    /// The whole keychain item. It is shared with Claude Code and can hold keys this app does not know.
+    var root: [String: Any]
+    /// Account of the item, nil when it is not the current user's: such an item is never written.
+    let account: String?
 
-// MARK: - Token Refresh
-
-func writeKeychainOAuth(_ oauth: [String: Any]) {
-    let json: [String: Any] = ["claudeAiOauth": oauth]
-    guard let data = try? JSONSerialization.data(withJSONObject: json),
-          let str = String(data: data, encoding: .utf8) else { return }
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-    proc.arguments = ["add-generic-password", "-U", "-s", "Claude Code-credentials",
-                       "-a", NSUserName(), "-w", str]
-    proc.standardOutput = Pipe()
-    proc.standardError = Pipe()
-    try? proc.run()
-    proc.waitUntilExit()
-}
-
-func refreshOAuthToken() async -> String? {
-    guard let oauth = runSecurityCommand(),
-          let refreshToken = oauth["refreshToken"] as? String else { return nil }
-
-    let clientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-    let body = "grant_type=refresh_token&refresh_token=\(refreshToken)&client_id=\(clientId)"
-
-    var request = URLRequest(url: URL(string: "https://platform.claude.com/v1/oauth/token")!)
-    request.httpMethod = "POST"
-    request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-    request.httpBody = body.data(using: .utf8)
-
-    guard let (respData, response) = try? await URLSession.shared.data(for: request),
-          let http = response as? HTTPURLResponse, http.statusCode == 200,
-          let respJson = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
-          let newAccessToken = respJson["access_token"] as? String else { return nil }
-
-    var updated = oauth
-    updated["accessToken"] = newAccessToken
-    if let newRefresh = respJson["refresh_token"] as? String { updated["refreshToken"] = newRefresh }
-    if let expiresIn = respJson["expires_in"] as? Double {
-        updated["expiresAt"] = Int64((Date().timeIntervalSince1970 + expiresIn) * 1000)
+    var oauth: [String: Any] { root["claudeAiOauth"] as? [String: Any] ?? [:] }
+    var accessToken: String? { oauth["accessToken"] as? String }
+    var refreshToken: String? { oauth["refreshToken"] as? String }
+    var isExpired: Bool {
+        guard let expiresAt = (oauth["expiresAt"] as? NSNumber)?.doubleValue else { return false }
+        return Date().timeIntervalSince1970 * 1000 >= expiresAt
     }
-    writeKeychainOAuth(updated)
+}
 
-    return newAccessToken
+/// Runs /usr/bin/security and returns its output, or nil when it fails.
+func runSecurity(_ arguments: [String], input: String? = nil) -> Data? {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+    proc.arguments = arguments
+    let output = Pipe()
+    let stdin = Pipe()
+    proc.standardInput = stdin
+    proc.standardOutput = output
+    proc.standardError = FileHandle.nullDevice
+    guard (try? proc.run()) != nil else { return nil }
+    if let input = input { try? stdin.fileHandleForWriting.write(contentsOf: Data(input.utf8)) }
+    try? stdin.fileHandleForWriting.close()
+    // Read before waiting: a full pipe would block the child forever
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    return proc.terminationStatus == 0 ? data : nil
+}
+
+func readCredentials() -> Credentials? {
+    func read(account: String?) -> Credentials? {
+        let accountArguments = account.map { ["-a", $0] } ?? []
+        guard let data = runSecurity(["find-generic-password", "-s", keychainService] + accountArguments + ["-w"]),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              root["claudeAiOauth"] is [String: Any] else { return nil }
+        return Credentials(root: root, account: account)
+    }
+    return read(account: NSUserName()) ?? read(account: nil)
+}
+
+/// The `security -i` command that stores the credentials, or nil when they cannot be passed safely.
+func keychainWriteCommand(_ credentials: Credentials) -> String? {
+    guard let account = credentials.account,
+          let data = try? JSONSerialization.data(withJSONObject: credentials.root, options: .withoutEscapingSlashes),
+          let json = String(data: data, encoding: .utf8) else { return nil }
+    // Backslash escapes also apply inside single quotes. Serialized JSON has no raw newline.
+    func quote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'") + "'"
+    }
+    let command = "add-generic-password -U -s \(quote(keychainService)) -a \(quote(account)) -w \(quote(json))\n"
+    return command.utf8.count <= maxSecurityLineBytes ? command : nil
+}
+
+/// Goes through stdin: process arguments are visible to other users with `ps`.
+func writeCredentials(_ credentials: Credentials) -> Bool {
+    guard let command = keychainWriteCommand(credentials) else { return false }
+    for _ in 0..<2 {
+        _ = runSecurity(["-i"], input: command)
+        if readCredentials()?.accessToken == credentials.accessToken { return true }
+    }
+    return false
 }
 
 // MARK: - API
 
+/// No disk cache or cookies: responses can hold tokens.
+let apiSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 20
+    return URLSession(configuration: config)
+}()
+
+enum UsageError: String, Error {
+    case noCredentials = "Not signed in. Log in with Claude Code."
+    case tokenExpired = "Token expired. Open Claude Code."
+    case tokenNotSaved = "Token not saved. Log in again."
+    case rateLimited = "Rate limited. Will retry."
+    case unavailable = "Usage unavailable. Will retry."
+}
+
+func formEncode(_ value: String) -> String {
+    let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+    return value.addingPercentEncoding(withAllowedCharacters: unreserved) ?? ""
+}
+
+/// Replaces an access token that expired or that the API rejected.
+func refreshOAuthToken(rejected: String) async -> Result<String, UsageError> {
+    // Claude Code may have renewed it already
+    guard let current = readCredentials(), let currentToken = current.accessToken else { return .failure(.noCredentials) }
+    if currentToken != rejected, !current.isExpired { return .success(currentToken) }
+
+    // The refresh token is single use: do not spend it when the new one could not be stored.
+    // The padding leaves room for longer tokens.
+    var probe = current
+    probe.root["padding"] = String(repeating: "x", count: 200)
+    guard let refreshToken = current.refreshToken, keychainWriteCommand(probe) != nil else {
+        return .failure(.tokenExpired)
+    }
+
+    let clientId = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+    var request = URLRequest(url: URL(string: "https://platform.claude.com/v1/oauth/token")!)
+    request.httpMethod = "POST"
+    request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+    request.httpBody = Data(
+        "grant_type=refresh_token&refresh_token=\(formEncode(refreshToken))&client_id=\(clientId)".utf8)
+
+    guard let (data, response) = try? await apiSession.data(for: request),
+          let http = response as? HTTPURLResponse else { return .failure(.unavailable) }
+    guard http.statusCode == 200,
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let newAccessToken = json["access_token"] as? String else {
+        return .failure(http.statusCode == 429 ? .rateLimited : .tokenExpired)
+    }
+
+    // Start from the item as it is now, so nothing Claude Code wrote meanwhile is lost
+    var updated = readCredentials() ?? current
+    if updated.refreshToken != refreshToken, let token = updated.accessToken { return .success(token) }
+    var oauth = updated.oauth
+    oauth["accessToken"] = newAccessToken
+    if let newRefreshToken = json["refresh_token"] as? String { oauth["refreshToken"] = newRefreshToken }
+    if let expiresIn = json["expires_in"] as? Double {
+        oauth["expiresAt"] = Int64((Date().timeIntervalSince1970 + expiresIn) * 1000)
+    }
+    updated.root["claudeAiOauth"] = oauth
+    guard writeCredentials(updated) else {
+        NSLog("[ClaudeBar] Could not save the refreshed token to the keychain")
+        return .failure(.tokenNotSaved)
+    }
+    return .success(newAccessToken)
+}
+
 enum FetchResult {
     case success(UsageData)
-    case needsRefresh
-    case failure
+    case unauthorized
+    case failure(UsageError)
 }
 
 func fetchUsageData(token: String) async -> FetchResult {
@@ -150,15 +226,16 @@ func fetchUsageData(token: String) async -> FetchResult {
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.setValue("claude-code/2.1.66", forHTTPHeaderField: "User-Agent")
 
-    guard let (data, response) = try? await URLSession.shared.data(for: request),
-          let http = response as? HTTPURLResponse else { return .failure }
+    guard let (data, response) = try? await apiSession.data(for: request),
+          let http = response as? HTTPURLResponse else { return .failure(.unavailable) }
 
-    if http.statusCode == 429 || http.statusCode == 401 { return .needsRefresh }
+    if http.statusCode == 401 { return .unauthorized }
+    if http.statusCode == 429 { return .failure(.rateLimited) }
 
     guard http.statusCode == 200,
           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           json["five_hour"] != nil else {
-        return .failure
+        return .failure(.unavailable)
     }
 
     let fiveHour = json["five_hour"] as? [String: Any]
@@ -182,6 +259,33 @@ func fetchUsageData(token: String) async -> FetchResult {
         sevenDayResetsAt: parseDate(sevenDay?["resets_at"] as? String),
         extraUsageCents: (extra?["used_credits"] as? Double) ?? 0
     ))
+}
+
+/// Not isolated to the main actor: the keychain reads block their thread.
+func loadUsage() async -> Result<UsageData, UsageError> {
+    guard let credentials = readCredentials(), var token = credentials.accessToken else {
+        return .failure(.noCredentials)
+    }
+    var canRefresh = true
+    if credentials.isExpired {
+        canRefresh = false
+        switch await refreshOAuthToken(rejected: token) {
+        case .success(let newToken): token = newToken
+        case .failure(let error): return .failure(error)
+        }
+    }
+    var result = await fetchUsageData(token: token)
+    if case .unauthorized = result, canRefresh {
+        switch await refreshOAuthToken(rejected: token) {
+        case .success(let newToken): result = await fetchUsageData(token: newToken)
+        case .failure(let error): return .failure(error)
+        }
+    }
+    switch result {
+    case .success(let data): return .success(data)
+    case .unauthorized: return .failure(.tokenExpired)
+    case .failure(let error): return .failure(error)
+    }
 }
 
 // MARK: - Drawing Helpers
@@ -292,14 +396,13 @@ func renderMenuBarIcon(usage: UsageData?, extraDelta: Double = 0) -> NSImage {
         let d5h = driftPct(usage: u.fiveHourPct, resetsAt: u.resetsAt, windowHours: 5)
         let d7d = driftPct(usage: u.sevenDayPct, resetsAt: u.sevenDayResetsAt, windowHours: 168)
 
-        drawRingInCtx(ctx, cx: cx1, cy: cy, r: r, sw: sw, pct: u.fiveHourPct, elapsed: e5h, drift: d5h)
-        drawRingInCtx(ctx, cx: cx2, cy: cy, r: r, sw: sw, pct: u.sevenDayPct, elapsed: e7d, drift: d7d)
-
         if !full5h {
+            drawRingInCtx(ctx, cx: cx1, cy: cy, r: r, sw: sw, pct: u.fiveHourPct, elapsed: e5h, drift: d5h)
             let lbl5h = "\(Int(u.fiveHourPct.rounded()))"
             drawCenterLabel(cx: cx1, cy: cy, text: lbl5h, fontSize: 8.5, color: labelColor(pct: u.fiveHourPct, drift: d5h, full: false))
         }
         if !full7d {
+            drawRingInCtx(ctx, cx: cx2, cy: cy, r: r, sw: sw, pct: u.sevenDayPct, elapsed: e7d, drift: d7d)
             let lbl7d = "\(Int(u.sevenDayPct.rounded()))"
             drawCenterLabel(cx: cx2, cy: cy, text: lbl7d, fontSize: 8.5, color: labelColor(pct: u.sevenDayPct, drift: d7d, full: false))
         }
@@ -339,9 +442,11 @@ func renderErrorIcon() -> NSImage {
 
 // MARK: - Popover Gauge
 
-func renderPopoverGauge(pct: Double, elapsed: Double?, drift: Double?, full: Bool) -> NSImage {
-    let size: CGFloat = 64
-    let r: CGFloat = 25
+let popoverGaugeSize: CGFloat = 80
+
+func renderPopoverGauge(pct: Double?, elapsed: Double?, drift: Double?, full: Bool) -> NSImage {
+    let size = popoverGaugeSize
+    let r: CGFloat = 33
     let sw: CGFloat = 6
     let cx = size / 2
     let cy = size / 2
@@ -349,11 +454,11 @@ func renderPopoverGauge(pct: Double, elapsed: Double?, drift: Double?, full: Boo
     let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { _ in
         guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
         drawTrackInCtx(ctx, cx: cx, cy: cy, r: r, sw: sw, full: full)
-        drawRingInCtx(ctx, cx: cx, cy: cy, r: r, sw: sw, pct: pct, elapsed: elapsed, drift: drift)
-        if !full {
-            let label = "\(Int(pct.rounded()))"
-            drawCenterLabel(cx: cx, cy: cy, text: label, fontSize: 18, color: labelColor(pct: pct, drift: drift, full: false))
+        if let pct = pct, !full {
+            drawRingInCtx(ctx, cx: cx, cy: cy, r: r, sw: sw, pct: pct, elapsed: elapsed, drift: drift)
         }
+        drawCenterLabel(cx: cx, cy: cy, text: pct.map { "\(Int($0.rounded()))%" } ?? "–", fontSize: 18,
+                        color: pct.map { labelColor(pct: $0, drift: drift, full: full) } ?? .secondaryLabelColor)
         return true
     }
     image.isTemplate = false
@@ -362,146 +467,211 @@ func renderPopoverGauge(pct: Double, elapsed: Double?, drift: Double?, full: Boo
 
 // MARK: - Popover View Controller
 
+/// Title, gauge, pace and reset time of one usage window.
+class WindowColumn: NSStackView {
+    private let name: String
+    private let windowHours: Double
+    private let gauge = NSImageView()
+    private let paceLabel = NSTextField(labelWithString: "")
+    private let resetLabel = NSTextField(labelWithString: "")
+
+    init(name: String, windowHours: Double) {
+        self.name = name
+        self.windowHours = windowHours
+        super.init(frame: .zero)
+
+        let title = NSTextField(labelWithString: name)
+        title.font = .systemFont(ofSize: 11, weight: .medium)
+        title.textColor = .secondaryLabelColor
+        paceLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        paceLabel.toolTip = "Usage compared with the time elapsed in this window (the tick on the ring)"
+        resetLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        resetLabel.textColor = .secondaryLabelColor
+
+        gauge.imageScaling = .scaleNone
+        gauge.widthAnchor.constraint(equalToConstant: popoverGaugeSize).isActive = true
+        gauge.heightAnchor.constraint(equalToConstant: popoverGaugeSize).isActive = true
+
+        orientation = .vertical
+        alignment = .centerX
+        spacing = 2
+        for view in [title, gauge, paceLabel, resetLabel] { addArrangedSubview(view) }
+        setCustomSpacing(6, after: title)
+        setCustomSpacing(6, after: gauge)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func update(pct: Double?, resetsAt: Date?) {
+        let elapsed = elapsedPct(resetsAt: resetsAt, windowHours: windowHours)
+        let drift = pct.flatMap { driftPct(usage: $0, resetsAt: resetsAt, windowHours: windowHours) }
+        let full = (pct ?? 0) >= 100
+        gauge.image = renderPopoverGauge(pct: pct, elapsed: elapsed, drift: drift, full: full)
+        gauge.setAccessibilityLabel("\(name) usage: \(pct.map { "\(Int($0))%" } ?? "unknown")")
+
+        // A space keeps the line height, so the popover does not jump
+        paceLabel.stringValue = full ? "Limit reached" : drift.map { formatPace($0) } ?? " "
+        paceLabel.textColor = labelColor(pct: pct ?? 0, drift: drift, full: full)
+        if let resetsAt = resetsAt, resetsAt > Date() {
+            resetLabel.stringValue = "Resets in \(formatRelativeTime(resetsAt))"
+        } else {
+            resetLabel.stringValue = pct == nil ? " " : "No active window"
+        }
+    }
+}
+
 class PopoverViewController: NSViewController {
-    private let gauge5hView = NSImageView()
-    private let gauge7dView = NSImageView()
-    private let detail5h = NSTextField(labelWithString: "--")
-    private let detail7d = NSTextField(labelWithString: "--")
+    private let contentWidth: CGFloat = 248
+    private let column5h = WindowColumn(name: "5 hours", windowHours: 5)
+    private let column7d = WindowColumn(name: "7 days", windowHours: 168)
     private let extraLabel = NSTextField(labelWithString: "")
-    private var loginCheckbox: NSButton?
+    private let extraRow = NSStackView()
+    private let errorLabel = NSTextField(wrappingLabelWithString: "")
+    private let errorRow = NSStackView()
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let spinner = NSProgressIndicator()
+    private var refreshButton: NSButton?
     var onRefresh: (() -> Void)?
     var onQuit: (() -> Void)?
 
+    private func iconButton(symbol: String, label: String, action: Selector) -> NSButton {
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label) ?? NSImage()
+        let button = NSButton(image: image, target: self, action: action)
+        button.isBordered = false
+        button.contentTintColor = .secondaryLabelColor
+        button.toolTip = label
+        button.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        return button
+    }
+
+    /// One view on the left edge, one on the right edge.
+    private func edgeRow(_ left: NSView, _ right: [NSView]) -> NSStackView {
+        let row = NSStackView()
+        row.addView(left, in: .leading)
+        for view in right { row.addView(view, in: .trailing) }
+        return row
+    }
+
     override func loadView() {
-        let gaugeSize: CGFloat = 64
+        let title = NSTextField(labelWithString: "Claude usage")
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        let refresh = iconButton(symbol: "arrow.clockwise", label: "Refresh", action: #selector(refreshTapped))
+        refreshButton = refresh
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isDisplayedWhenStopped = false
+        let header = edgeRow(title, [spinner, refresh])
+        // Same height with the button or the spinner, so refreshing does not move the content
+        header.heightAnchor.constraint(equalToConstant: 20).isActive = true
 
-        for gv in [gauge5hView, gauge7dView] {
-            gv.imageScaling = .scaleNone
-            gv.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                gv.widthAnchor.constraint(equalToConstant: gaugeSize),
-                gv.heightAnchor.constraint(equalToConstant: gaugeSize),
-            ])
-        }
+        let gauges = NSStackView(views: [column5h, column7d])
+        gauges.distribution = .fillEqually
+        gauges.alignment = .top
+        gauges.spacing = 8
 
-        let title5h = NSTextField(labelWithString: "5 hours")
-        let title7d = NSTextField(labelWithString: "7 days")
-        for lbl in [title5h, title7d] {
-            lbl.font = .systemFont(ofSize: 11, weight: .medium)
-            lbl.textColor = .secondaryLabelColor
-            lbl.alignment = .center
-        }
-        for lbl in [detail5h, detail7d] {
-            lbl.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-            lbl.alignment = .center
-        }
+        let extraTitle = NSTextField(labelWithString: "Extra usage")
+        extraTitle.font = .systemFont(ofSize: 12)
+        extraTitle.textColor = .secondaryLabelColor
+        extraLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        extraRow.addView(extraTitle, in: .leading)
+        extraRow.addView(extraLabel, in: .trailing)
 
-        let col5h = NSStackView(views: [title5h, gauge5hView, detail5h])
-        col5h.orientation = .vertical; col5h.alignment = .centerX; col5h.spacing = 4
-        let col7d = NSStackView(views: [title7d, gauge7dView, detail7d])
-        col7d.orientation = .vertical; col7d.alignment = .centerX; col7d.spacing = 4
+        let warning = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill",
+                                                 accessibilityDescription: "Error") ?? NSImage())
+        warning.contentTintColor = .systemOrange
+        warning.setContentHuggingPriority(.required, for: .horizontal)
+        errorLabel.font = .systemFont(ofSize: 12)
+        errorLabel.isSelectable = false
+        errorLabel.preferredMaxLayoutWidth = contentWidth - 28
+        errorRow.addView(warning, in: .leading)
+        errorRow.addView(errorLabel, in: .leading)
+        errorRow.spacing = 6
 
-        let topRow = NSStackView(views: [col5h, col7d])
-        topRow.orientation = .horizontal; topRow.distribution = .fillEqually; topRow.spacing = 20
+        let separator = NSBox()
+        separator.boxType = .separator
 
-        let sep = NSBox(); sep.boxType = .separator
+        statusLabel.font = .systemFont(ofSize: 11)
+        statusLabel.textColor = .secondaryLabelColor
+        let footer = edgeRow(statusLabel, [
+            iconButton(symbol: "ellipsis.circle", label: "Options", action: #selector(showOptions(_:))),
+        ])
 
-        extraLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        extraLabel.textColor = .secondaryLabelColor
-        extraLabel.alignment = .center
-
-        let loginBtn = NSButton(checkboxWithTitle: "Launch at Login", target: self, action: #selector(toggleLogin))
-        loginBtn.controlSize = .small
-        if #available(macOS 13.0, *) {
-            loginBtn.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        }
-        self.loginCheckbox = loginBtn
-
-        let refreshBtn = NSButton(title: "Refresh", target: self, action: #selector(refreshTapped))
-        refreshBtn.bezelStyle = .rounded; refreshBtn.controlSize = .small
-        let quitBtn = NSButton(title: "Quit", target: self, action: #selector(quitTapped))
-        quitBtn.bezelStyle = .rounded; quitBtn.controlSize = .small
-
-        let btnRow = NSStackView(views: [refreshBtn, quitBtn])
-        btnRow.orientation = .horizontal; btnRow.spacing = 8
-
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
-        let versionLabel = NSTextField(labelWithString: version.hasPrefix("v") ? version : "v\(version)")
-        versionLabel.font = .systemFont(ofSize: 9)
-        versionLabel.textColor = .tertiaryLabelColor
-        versionLabel.alignment = .center
-
-        let mainStack = NSStackView(views: [topRow, sep, extraLabel, loginBtn, btnRow, versionLabel])
-        mainStack.orientation = .vertical; mainStack.spacing = 10; mainStack.alignment = .centerX
+        let rows = [header, gauges, errorRow, extraRow, separator, footer]
+        let mainStack = NSStackView(views: rows)
+        mainStack.orientation = .vertical
+        mainStack.spacing = 12
+        mainStack.setCustomSpacing(8, after: separator)
         mainStack.translatesAutoresizingMaskIntoConstraints = false
 
         let root = NSView()
         root.addSubview(mainStack)
-        NSLayoutConstraint.activate([
-            mainStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
-            mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
-            mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
+        NSLayoutConstraint.activate(rows.map { $0.widthAnchor.constraint(equalToConstant: contentWidth) } + [
+            mainStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+            mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10),
+            mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
         ])
-
-        self.view = root
+        view = root
     }
 
-    func update(usage: UsageData?, extraRate: Double? = nil) {
-        let e5h = usage.flatMap { elapsedPct(resetsAt: $0.resetsAt, windowHours: 5) }
-        let e7d = usage.flatMap { elapsedPct(resetsAt: $0.sevenDayResetsAt, windowHours: 168) }
-        let d5h = usage.flatMap { driftPct(usage: $0.fiveHourPct, resetsAt: $0.resetsAt, windowHours: 5) }
-        let d7d = usage.flatMap { driftPct(usage: $0.sevenDayPct, resetsAt: $0.sevenDayResetsAt, windowHours: 168) }
+    func update(usage: UsageData?, extraRate: Double?, updatedAt: Date?, error: UsageError?, refreshing: Bool) {
+        loadViewIfNeeded()
+        column5h.update(pct: usage?.fiveHourPct, resetsAt: usage?.resetsAt)
+        column7d.update(pct: usage?.sevenDayPct, resetsAt: usage?.sevenDayResetsAt)
 
         let extra = usage?.extraUsageCents ?? 0
-        gauge5hView.image = renderPopoverGauge(
-            pct: usage?.fiveHourPct ?? 0, elapsed: e5h, drift: d5h, full: (usage?.fiveHourPct ?? 0) >= 100)
-        gauge7dView.image = renderPopoverGauge(
-            pct: usage?.sevenDayPct ?? 0, elapsed: e7d, drift: d7d, full: (usage?.sevenDayPct ?? 0) >= 100)
+        var extraText = String(format: "$%.2f", extra / 100)
+        if let rate = extraRate, rate > 0 { extraText += String(format: "  ·  $%.2f/h", rate / 100) }
+        extraLabel.stringValue = extraText
+        extraRow.isHidden = extra <= 0
 
-        if let d = d5h, let u = usage {
-            let reset = u.resetsAt.map { formatRelativeTime($0) } ?? "--"
-            detail5h.stringValue = "\(formatDrift(d)) · \(reset)"
-            detail5h.textColor = driftNSColor(d)
-        } else {
-            detail5h.stringValue = "--"
-            detail5h.textColor = .secondaryLabelColor
-        }
-        if let d = d7d, let u = usage {
-            let reset = u.sevenDayResetsAt.map { formatRelativeTime($0) } ?? "--"
-            detail7d.stringValue = "\(formatDrift(d)) · \(reset)"
-            detail7d.textColor = driftNSColor(d)
-        } else {
-            detail7d.stringValue = "--"
-            detail7d.textColor = .secondaryLabelColor
-        }
+        errorLabel.stringValue = error?.rawValue ?? ""
+        errorRow.isHidden = error == nil
 
-        var extraStr = "extra  \(String(format: "$%.2f", extra / 100))"
-        if let rate = extraRate, rate > 0 {
-            extraStr += "  (\(String(format: "$%.2f", rate / 100))/h)"
-        }
-        extraLabel.stringValue = extraStr
+        statusLabel.stringValue = updatedAt.map { "Updated \(formatAge($0))" } ?? (refreshing ? "Loading…" : "No data yet")
+        refreshButton?.isHidden = refreshing
+        if refreshing { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+        spinner.isHidden = !refreshing
+    }
+
+    @objc private func showOptions(_ sender: NSButton) {
+        let menu = NSMenu()
+        let login = menu.addItem(withTitle: "Launch at Login", action: #selector(toggleLogin), keyEquivalent: "")
+        login.target = self
+        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.addItem(.separator())
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+        menu.addItem(withTitle: "Version \(version)", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Quit Claude Usage Bar", action: #selector(quitTapped), keyEquivalent: "").target = self
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 4), in: sender)
     }
 
     @objc private func refreshTapped() { onRefresh?() }
     @objc private func quitTapped() { onQuit?() }
-    @available(macOS 13.0, *)
+
     @objc private func toggleLogin() {
-        if SMAppService.mainApp.status == .enabled {
-            try? SMAppService.mainApp.unregister()
-        } else {
-            try? SMAppService.mainApp.register()
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
+            }
+        } catch {
+            NSLog("[ClaudeBar] Launch at Login failed: %@", error.localizedDescription)
         }
-        loginCheckbox?.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 }
 
 // MARK: - App Delegate
 
-class AppDelegate: NSObject, NSApplicationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var timer: Timer?
     private var usage: UsageData?
+    private var updatedAt: Date?
+    private var lastError: UsageError?
+    private var isRefreshing = false
     private var eventMonitor: Any?
     private var extraTrackStart: (date: Date, cents: Double)?
 
@@ -522,6 +692,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let p = NSPopover()
         p.contentViewController = popoverVC
         p.behavior = .transient
+        p.delegate = self
         return p
     }()
 
@@ -536,13 +707,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             self?.refresh()
         }
+        timer?.tolerance = 30
     }
 
     @objc private func togglePopover(_ sender: NSStatusBarButton) {
         if popover.isShown {
             closePopover()
         } else {
-            popoverVC.update(usage: usage, extraRate: currentExtraRate)
+            updatePopover()
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
             eventMonitor = NSEvent.addGlobalMonitorForEvents(
                 matching: [.leftMouseDown, .rightMouseDown]
@@ -554,63 +726,69 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func closePopover() {
         popover.performClose(nil)
+    }
+
+    /// Also called when the popover closes by itself, for example with Escape.
+    func popoverDidClose(_ notification: Notification) {
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
             eventMonitor = nil
         }
     }
 
+    private func updatePopover() {
+        popoverVC.update(usage: usage, extraRate: currentExtraRate, updatedAt: updatedAt,
+                         error: lastError, refreshing: isRefreshing)
+    }
+
     private func refresh() {
-        Task {
-            // If token is expired, try to refresh before fetching
-            if isTokenExpired() {
-                let _ = await refreshOAuthToken()
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        if popover.isShown { updatePopover() }
+        Task { @MainActor in
+            let result = await loadUsage()
+            isRefreshing = false
+            switch result {
+            case .success(let data):
+                usage = data
+                updatedAt = Date()
+                lastError = nil
+                trackExtraUsage(data)
+            case .failure(let error):
+                NSLog("[ClaudeBar] %@", error.rawValue)
+                lastError = error
             }
-            guard var token = readOAuthToken() else {
-                NSLog("[ClaudeBar] No OAuth token found in keychain")
-                await MainActor.run { self.statusItem.button?.image = renderErrorIcon() }
-                return
-            }
-            var result = await fetchUsageData(token: token)
-            // On 429/401, try refreshing the token once
-            if case .needsRefresh = result {
-                if let newToken = await refreshOAuthToken() {
-                    token = newToken
-                    result = await fetchUsageData(token: token)
-                }
-            }
-            guard case .success(let data) = result else {
-                await MainActor.run {
-                    if self.usage == nil {
-                        self.statusItem.button?.image = renderErrorIcon()
-                    }
-                }
-                return
-            }
-            await MainActor.run {
-                self.usage = data
-
-                if data.extraUsageCents > 0 {
-                    let now = Date()
-                    let shouldReset: Bool
-                    if let start = self.extraTrackStart {
-                        shouldReset = !Calendar.current.isDate(start.date, inSameDayAs: now)
-                            || data.extraUsageCents < start.cents
-                    } else {
-                        shouldReset = true
-                    }
-                    if shouldReset {
-                        self.extraTrackStart = (date: now, cents: data.extraUsageCents)
-                    }
-                } else {
-                    self.extraTrackStart = nil
-                }
-
-                let extraDelta = self.extraTrackStart.map { max(0, data.extraUsageCents - $0.cents) } ?? 0
-                self.statusItem.button?.image = renderMenuBarIcon(usage: data, extraDelta: extraDelta)
-                if self.popover.isShown { self.popoverVC.update(usage: data, extraRate: self.currentExtraRate) }
-            }
+            updateStatusItem()
+            if popover.isShown { updatePopover() }
         }
+    }
+
+    private func trackExtraUsage(_ data: UsageData) {
+        guard data.extraUsageCents > 0 else {
+            extraTrackStart = nil
+            return
+        }
+        let now = Date()
+        if let start = extraTrackStart, Calendar.current.isDate(start.date, inSameDayAs: now),
+           data.extraUsageCents >= start.cents { return }
+        extraTrackStart = (date: now, cents: data.extraUsageCents)
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem.button else { return }
+        var summary = "Claude usage"
+        if let usage = usage {
+            let extraDelta = extraTrackStart.map { max(0, usage.extraUsageCents - $0.cents) } ?? 0
+            button.image = renderMenuBarIcon(usage: usage, extraDelta: extraDelta)
+            summary = "Claude usage: 5h \(Int(usage.fiveHourPct))%, 7d \(Int(usage.sevenDayPct))%"
+        } else {
+            button.image = renderErrorIcon()
+        }
+        if let error = lastError { summary += ". \(error.rawValue)" }
+        // Dimmed: the numbers are the last known ones
+        button.alphaValue = usage != nil && lastError != nil ? 0.5 : 1
+        button.toolTip = summary
+        button.setAccessibilityLabel(summary)
     }
 }
 
