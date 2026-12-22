@@ -157,6 +157,7 @@ let apiSession: URLSession = {
 enum UsageError: String, Error {
     case noCredentials = "Not signed in. Log in with Claude Code."
     case tokenExpired = "Token expired. Open Claude Code."
+    case renewalPending = "Token expired. Renewing in a few minutes."
     case tokenNotSaved = "Token not saved. Log in again."
     case rateLimited = "Rate limited. Will retry."
     case unavailable = "Usage unavailable. Will retry."
@@ -165,6 +166,30 @@ enum UsageError: String, Error {
 func formEncode(_ value: String) -> String {
     let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
     return value.addingPercentEncoding(withAllowedCharacters: unreserved) ?? ""
+}
+
+/// Lets Claude Code renew the shared token first. Refresh tokens are single use, so two apps
+/// renewing at the same moment can sign the user out.
+actor RenewalGate {
+    /// Just under two and six 5 minute refresh cycles
+    static let unusableDelay: TimeInterval = 9 * 60
+    /// The API can also answer 429 for a stale token, but it mostly means a real rate limit
+    static let rateLimitDelay: TimeInterval = 29 * 60
+
+    private var token: String?
+    private var since: TimeInterval = 0
+
+    /// True once the same token has been unusable for the delay. `now` does not advance during sleep,
+    /// so Claude Code also gets its chance after a wake up.
+    func mayRenew(_ token: String, after delay: TimeInterval, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        if self.token != token {
+            self.token = token
+            since = now
+        }
+        return now - since >= delay
+    }
+
+    func reset() { token = nil }
 }
 
 /// Replaces an access token that expired or that the API rejected.
@@ -262,29 +287,39 @@ func fetchUsageData(token: String) async -> FetchResult {
 }
 
 /// Not isolated to the main actor: the keychain reads block their thread.
-func loadUsage() async -> Result<UsageData, UsageError> {
-    guard let credentials = readCredentials(), var token = credentials.accessToken else {
+func loadUsage(gate: RenewalGate) async -> Result<UsageData, UsageError> {
+    guard let credentials = readCredentials(), let token = credentials.accessToken else {
         return .failure(.noCredentials)
     }
-    var canRefresh = true
-    if credentials.isExpired {
-        canRefresh = false
-        switch await refreshOAuthToken(rejected: token) {
-        case .success(let newToken): token = newToken
-        case .failure(let error): return .failure(error)
+    var delay = RenewalGate.unusableDelay
+    var pendingError = UsageError.renewalPending
+    if !credentials.isExpired {
+        switch await fetchUsageData(token: token) {
+        case .success(let data):
+            await gate.reset()
+            return .success(data)
+        case .unauthorized:
+            break
+        case .failure(.rateLimited):
+            delay = RenewalGate.rateLimitDelay
+            pendingError = .rateLimited
+        case .failure(let error):
+            return .failure(error)
         }
     }
-    var result = await fetchUsageData(token: token)
-    if case .unauthorized = result, canRefresh {
-        switch await refreshOAuthToken(rejected: token) {
-        case .success(let newToken): result = await fetchUsageData(token: newToken)
+    guard await gate.mayRenew(token, after: delay) else { return .failure(pendingError) }
+
+    switch await refreshOAuthToken(rejected: token) {
+    case .failure(let error):
+        return .failure(error)
+    case .success(let newToken):
+        switch await fetchUsageData(token: newToken) {
+        case .success(let data):
+            await gate.reset()
+            return .success(data)
+        case .unauthorized: return .failure(.tokenExpired)
         case .failure(let error): return .failure(error)
         }
-    }
-    switch result {
-    case .success(let data): return .success(data)
-    case .unauthorized: return .failure(.tokenExpired)
-    case .failure(let error): return .failure(error)
     }
 }
 
@@ -672,6 +707,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var updatedAt: Date?
     private var lastError: UsageError?
     private var isRefreshing = false
+    private let renewalGate = RenewalGate()
     private var eventMonitor: Any?
     private var extraTrackStart: (date: Date, cents: Double)?
 
@@ -746,7 +782,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         isRefreshing = true
         if popover.isShown { updatePopover() }
         Task { @MainActor in
-            let result = await loadUsage()
+            let result = await loadUsage(gate: renewalGate)
             isRefreshing = false
             switch result {
             case .success(let data):
